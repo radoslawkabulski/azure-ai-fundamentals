@@ -1,0 +1,1125 @@
+### MCP vs Function Calling vs AI Search Tool
+
+To jest pytanie które dostaniesz na rozmowie rekrutacyjnej:
+
+| Kryterium | Function Calling | AI Search Tool | MCP |
+|---|---|---|---|
+| Gdzie żyje logika | W Twoim kodzie | W Azure AI Search | Na MCP serwerze |
+| Reużywalność | Brak (per-agent) | Brak (per-index) | Pełna (wiele klientów) |
+| Standaryzacja | Brak | Azure-specific | Open standard |
+| Discovery | Ręczna (definiujesz) | Automatyczna | Automatyczna |
+| Najlepiej dla | Custom business logic | Dokumenty/KB | Istniejące systemy |
+| Przykład użycia | Kalkulator kosztu | Baza wiedzy | GitHub, Jira, Azure |
+
+
+
+
+---
+
+Sprawdzam aktualną dokumentację MCP na Azure przed przygotowaniem materiałów.Mam wszystko. Piszę materiały na Dzień 5.
+
+---
+
+# 📅 Dzień 5 — Model Context Protocol (MCP): Teoria + Własny serwer + Integracja z Foundry Agent
+
+## 🎯 Cel dnia
+Zrozumieć czym jest MCP, dlaczego Microsoft i cała branża go adoptuje, napisać własny serwer MCP z narzędziami enterprise, przetestować lokalnie i podłączyć Foundry Agent do publicznego MCP servera. Na końcu będziesz rozumieć kiedy używać Function Calling, kiedy AI Search Tool, a kiedy MCP — to jest wiedza senior architekta.
+
+---
+
+## 🏗️ Teoria — Co to jest MCP i dlaczego to ważne (45 min)
+
+### Problem który MCP rozwiązuje
+
+Przez lata każdy kto chciał połączyć LLM z zewnętrznym systemem pisał to od zera. GitHub → custom wrapper. Jira → custom wrapper. Azure Monitor → custom wrapper. Każda integracja inna, każda wymaga utrzymania, każda się psuje przy zmianie API.
+
+```
+ŚWIAT PRZED MCP:
+
+  Claude ──custom code──→ GitHub API
+  Claude ──custom code──→ Jira API  
+  Claude ──custom code──→ Azure Monitor
+  GPT-4  ──custom code──→ GitHub API    ← ten sam GitHub, ale inna integracja!
+  GPT-4  ──custom code──→ Jira API      ← kolejna duplikacja
+  
+  Wynik: N modeli × M systemów = N×M integracji do utrzymania
+```
+
+MCP (Model Context Protocol) to standard opracowany przez Anthropic w 2024, który Microsoft w pełni zaadoptował w 2025. Działa jak USB-C dla AI — jeden standard, działa wszędzie:
+
+```
+ŚWIAT Z MCP:
+
+  GitHub MCP Server ←── Claude (MCP Client)
+  GitHub MCP Server ←── GPT-4 (MCP Client)
+  GitHub MCP Server ←── Foundry Agent (MCP Client)
+  GitHub MCP Server ←── Twoja aplikacja (MCP Client)
+  
+  Wynik: 1 serwer × N klientów — GitHub pisze raz, wszyscy korzystają
+```
+
+### Architektura MCP — trzy role
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  HOST (np. Claude Desktop, VS Code, Twoja aplikacja)            │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │  MCP CLIENT (zarządza połączeniami do serwerów)          │   │
+│  └──────────────┬──────────────────┬────────────────────────┘   │
+└─────────────────┼──────────────────┼────────────────────────────┘
+                  │ MCP Protocol     │ MCP Protocol
+                  │ (JSON-RPC 2.0)   │ (JSON-RPC 2.0)
+       ┌──────────▼──────────┐ ┌────▼──────────────────┐
+       │  MCP SERVER A       │ │  MCP SERVER B          │
+       │  (GitHub Tools)     │ │  (Twoje enterprise     │
+       │  - list_repos       │ │   narzędzia)           │
+       │  - create_pr        │ │  - get_azure_status     │
+       │  - review_code      │ │  - check_apim_health   │
+       └──────────┬──────────┘ └──────────┬─────────────┘
+                  │                       │
+            GitHub API             Azure REST API
+```
+
+### Trzy prymitywy MCP — co może serwer
+
+MCP serwer może eksponować trzy typy zasobów:
+
+```
+TOOLS (Narzędzia) — agent je wywołuje, mogą mieć efekty uboczne
+  @mcp.tool
+  def create_incident(title: str, severity: str) -> dict:
+      # Tworzy incident w PagerDuty, zwraca ID
+      
+RESOURCES (Zasoby) — read-only dane, agent je czyta jak pliki
+  @mcp.resource("azure://subscriptions/{sub_id}/resources")
+  def list_resources(sub_id: str) -> str:
+      # Zwraca listę zasobów Azure — bez efektów ubocznych
+
+PROMPTS (Szablony) — gotowe przepływy dla użytkownika
+  @mcp.prompt()
+  def incident_analysis_prompt(incident_id: str) -> str:
+      # Zwraca gotowy prompt do analizy incydentu
+```
+
+
+
+### Jak Foundry Agent łączy się z MCP
+
+```
+FLOW gdy Foundry Agent używa MCP:
+
+1. Agent dostaje pytanie: "Jakie PR czekają na review w repozytorium?"
+
+2. Model decyduje: "Muszę sprawdzić GitHub — mam tool 'github.list_pull_requests'"
+
+3. Agent Service wysyła request do MCP Servera:
+   POST https://api.githubcopilot.com/mcp/
+   Headers: Authorization: Bearer <github_token>
+   Body: {"tool": "list_pull_requests", "args": {"repo": "..."}}
+
+4. MCP Server odpowiada:
+   {"result": [{"id": 123, "title": "Fix APIM rate limit", ...}]}
+
+5. Model formułuje odpowiedź z tymi danymi
+
+WAŻNE: Foundry Agent Service obsługuje TYLKO remote MCP servers (HTTPS endpoints).
+Lokalny serwer musi być hostowany w Azure Container Apps lub Azure Functions.
+```
+
+---
+
+## ⚙️ Setup środowiska (15 min)
+
+```bash
+# Zainstaluj pakiety
+pip install fastmcp uvicorn azure-ai-agents azure-identity python-dotenv
+
+# Sprawdź wersję
+python -c "import fastmcp; print(fastmcp.__version__)"
+```
+
+Folder projektu:
+```
+day05-mcp/
+├── 13_mcp_server_platform.py    # Ćwiczenie 1: Twój MCP serwer
+├── 14_mcp_server_test.py        # Ćwiczenie 2: Test lokalny
+├── 15_mcp_agent_public.py       # Ćwiczenie 3: Agent z publicznym MCP
+└── .env
+```
+
+---
+
+## 💻 Ćwiczenia praktyczne
+
+### Ćwiczenie 1 — Napisz własny MCP Server dla Platform Engineering
+
+To jest serwer który reprezentuje Twoje enterprise narzędzia. W produkcji zamiast symulowanych danych byłyby prawdziwe wywołania Azure REST API, PagerDuty API, ServiceNow itd.
+
+**`13_mcp_server_platform.py`**
+
+```python
+"""
+Ćwiczenie 1: MCP Server dla Platform Engineering.
+
+Scenariusz enterprise: Twój zespół platform engineering zarządza:
+- Azure APIM (ruch API, polityki, subskrypcje)
+- AKS klastrami (health, workloady, namespace)
+- Incydentami (tworzenie, status, eskalacja)
+- Kosztami (report per team, anomalie)
+
+Ten serwer eksponuje te możliwości przez MCP — 
+dowolny klient (Foundry Agent, Claude Desktop, VS Code) może ich użyć.
+
+Uruchomienie lokalne:
+  python 13_mcp_server_platform.py
+  → serwer nasłuchuje na http://localhost:8000/mcp
+
+W produkcji: hostuj na Azure Container Apps (expose HTTPS endpoint)
+"""
+
+import json
+import random
+from datetime import datetime, timedelta
+from fastmcp import FastMCP
+
+# ─── INICJALIZACJA SERWERA ────────────────────────────────────────────────
+# Nazwa serwera pojawia się w narzędziach klienta
+mcp = FastMCP(
+    name="platform-engineering-tools",
+    instructions="""Jesteś połączony z narzędziami Platform Engineering.
+    Możesz sprawdzać status Azure APIM, AKS klastrów, zarządzać incydentami
+    i monitorować koszty. Używaj narzędzi aby udzielać dokładnych odpowiedzi
+    opartych na aktualnych danych z systemu."""
+)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TOOLS — agent wywołuje te funkcje (mogą mieć efekty uboczne)
+# ═══════════════════════════════════════════════════════════════════════════
+
+@mcp.tool
+def get_apim_health(
+    environment: str = "production"
+) -> dict:
+    """
+    Pobiera status zdrowia Azure API Management.
+    
+    Sprawdza availability, latency, error rate i aktywne subskrypcje.
+    Użyj gdy chcesz wiedzieć czy APIM działa poprawnie.
+    
+    Args:
+        environment: Środowisko do sprawdzenia: 'production', 'staging', 'dev'
+    
+    Returns:
+        Dict z metrykami zdrowia APIM
+    """
+    # W produkcji: wywołanie Azure Monitor API / APIM Management API
+    # Symulacja realistycznych danych
+    
+    health_data = {
+        "production": {
+            "status": "healthy",
+            "availability_pct": 99.94,
+            "avg_latency_ms": 142,
+            "error_rate_pct": 0.12,
+            "active_subscriptions": 847,
+            "requests_per_minute": 12453,
+            "gateway_url": "https://apim-prod.azure-api.net",
+            "region": "swedencentral",
+        },
+        "staging": {
+            "status": "degraded",
+            "availability_pct": 98.71,
+            "avg_latency_ms": 289,
+            "error_rate_pct": 1.83,
+            "active_subscriptions": 23,
+            "requests_per_minute": 156,
+            "gateway_url": "https://apim-staging.azure-api.net",
+            "region": "swedencentral",
+        },
+        "dev": {
+            "status": "healthy",
+            "availability_pct": 99.10,
+            "avg_latency_ms": 95,
+            "error_rate_pct": 0.45,
+            "active_subscriptions": 8,
+            "requests_per_minute": 34,
+            "gateway_url": "https://apim-dev.azure-api.net",
+            "region": "swedencentral",
+        }
+    }
+    
+    if environment not in health_data:
+        return {"error": f"Nieznane środowisko: {environment}. Użyj: production, staging, dev"}
+    
+    result = health_data[environment]
+    result["environment"] = environment
+    result["checked_at"] = datetime.utcnow().isoformat() + "Z"
+    
+    # Dodaj ocenę zdrowia
+    if result["error_rate_pct"] > 1.0:
+        result["recommendation"] = "UWAGA: Wysoki error rate. Sprawdź logi APIM i backend health."
+    elif result["avg_latency_ms"] > 200:
+        result["recommendation"] = "Podwyższona latency. Sprawdź backend service performance."
+    else:
+        result["recommendation"] = "Wszystkie metryki w normie."
+    
+    return result
+
+
+@mcp.tool
+def get_aks_cluster_status(
+    cluster_name: str = "aks-platform-prod"
+) -> dict:
+    """
+    Pobiera status AKS klastra: węzły, namespace, workloady.
+    
+    Sprawdza czy klaster jest dostępny, ile węzłów jest gotowych
+    i które workloady mogą mieć problemy.
+    
+    Args:
+        cluster_name: Nazwa klastra AKS (np. 'aks-platform-prod', 'aks-platform-dev')
+    
+    Returns:
+        Dict ze statusem klastra i listą potencjalnych problemów
+    """
+    clusters = {
+        "aks-platform-prod": {
+            "status": "Running",
+            "kubernetes_version": "1.31.2",
+            "node_pools": [
+                {"name": "system", "vm_size": "Standard_D4s_v3", "count": 3, "ready": 3},
+                {"name": "workload", "vm_size": "Standard_D8s_v3", "count": 5, "ready": 5},
+                {"name": "gpu", "vm_size": "Standard_NC6s_v3", "count": 2, "ready": 1},
+            ],
+            "namespaces": ["default", "platform-tools", "monitoring", "ingress-nginx", "cert-manager"],
+            "total_pods": 187,
+            "running_pods": 184,
+            "pending_pods": 2,
+            "failed_pods": 1,
+        },
+        "aks-platform-dev": {
+            "status": "Running",
+            "kubernetes_version": "1.31.2",
+            "node_pools": [
+                {"name": "system", "vm_size": "Standard_D2s_v3", "count": 3, "ready": 3},
+                {"name": "workload", "vm_size": "Standard_D4s_v3", "count": 2, "ready": 2},
+            ],
+            "namespaces": ["default", "development", "testing"],
+            "total_pods": 43,
+            "running_pods": 43,
+            "pending_pods": 0,
+            "failed_pods": 0,
+        }
+    }
+    
+    if cluster_name not in clusters:
+        available = list(clusters.keys())
+        return {"error": f"Klaster '{cluster_name}' nie znaleziony. Dostępne: {available}"}
+    
+    result = clusters[cluster_name]
+    result["cluster_name"] = cluster_name
+    result["checked_at"] = datetime.utcnow().isoformat() + "Z"
+    
+    # Analiza problemów
+    issues = []
+    for pool in result["node_pools"]:
+        if pool["ready"] < pool["count"]:
+            not_ready = pool["count"] - pool["ready"]
+            issues.append(f"Node pool '{pool['name']}': {not_ready} węzłów nie gotowych")
+    
+    if result["failed_pods"] > 0:
+        issues.append(f"{result['failed_pods']} pod(ów) w stanie Failed")
+    
+    if result["pending_pods"] > 3:
+        issues.append(f"{result['pending_pods']} pod(ów) w stanie Pending — możliwy brak zasobów")
+    
+    result["issues"] = issues if issues else []
+    result["health"] = "degraded" if issues else "healthy"
+    
+    return result
+
+
+@mcp.tool
+def create_incident(
+    title: str,
+    description: str,
+    severity: str,
+    affected_service: str,
+    team: str = "platform-engineering"
+) -> dict:
+    """
+    Tworzy nowy incydent w systemie zarządzania incydentami.
+    
+    Używaj gdy zidentyfikujesz problem wymagający natychmiastowej akcji.
+    Incydent zostanie przypisany do odpowiedniego on-call engineera.
+    
+    Args:
+        title: Krótki tytuł incydentu (max 100 znaków)
+        description: Szczegółowy opis problemu i dotychczasowe obserwacje
+        severity: Poziom krytyczności: 'P1' (krytyczny), 'P2' (wysoki), 'P3' (średni)
+        affected_service: Nazwa dotkniętej usługi (np. 'APIM-prod', 'AKS-prod', 'AI-Search')
+        team: Zespół odpowiedzialny (domyślnie 'platform-engineering')
+    
+    Returns:
+        Dict z ID incydentu i informacjami o przypisaniu
+    """
+    valid_severities = ["P1", "P2", "P3"]
+    if severity not in valid_severities:
+        return {"error": f"Nieprawidłowa severity: {severity}. Użyj: {valid_severities}"}
+    
+    # W produkcji: wywołanie PagerDuty API lub ServiceNow API
+    incident_id = f"INC-{random.randint(10000, 99999)}"
+    
+    on_call_map = {
+        "P1": "jan.kowalski@firma.com (primary) + michal.nowak@firma.com (backup)",
+        "P2": "anna.wisniewska@firma.com",
+        "P3": "Queue: platform-engineering-tickets",
+    }
+    
+    response_time_map = {
+        "P1": "15 minut",
+        "P2": "1 godzina", 
+        "P3": "4 godziny",
+    }
+    
+    result = {
+        "incident_id": incident_id,
+        "status": "created",
+        "title": title,
+        "severity": severity,
+        "affected_service": affected_service,
+        "team": team,
+        "assigned_to": on_call_map[severity],
+        "expected_response": response_time_map[severity],
+        "created_at": datetime.utcnow().isoformat() + "Z",
+        "war_room_url": f"https://teams.microsoft.com/incident/{incident_id}",
+        "dashboard_url": f"https://monitor.firma.com/incidents/{incident_id}",
+    }
+    
+    if severity == "P1":
+        result["alert"] = "🚨 P1 INCYDENT — War room aktywowany, stakeholderzy powiadomieni"
+    
+    return result
+
+
+@mcp.tool
+def get_cost_report(
+    team: str,
+    period: str = "current_month"
+) -> dict:
+    """
+    Pobiera raport kosztów Azure dla konkretnego zespołu.
+    
+    Pokazuje wydatki per serwis i porównanie z poprzednim miesiącem.
+    Użyj podczas planowania budżetu lub analizy anomalii kosztów.
+    
+    Args:
+        team: Nazwa zespołu (np. 'platform-engineering', 'data-team', 'frontend')
+        period: Okres: 'current_month', 'last_month', 'last_90_days'
+    
+    Returns:
+        Dict z raportem kosztów w USD
+    """
+    # W produkcji: Azure Cost Management API
+    base_costs = {
+        "platform-engineering": {
+            "AKS": 3240.50,
+            "APIM": 890.20,
+            "Azure AI Search": 375.00,
+            "Microsoft Foundry": 1240.80,
+            "Storage": 145.30,
+            "Networking": 234.60,
+        },
+        "data-team": {
+            "Azure Databricks": 5670.00,
+            "Azure Synapse": 2340.00,
+            "Storage": 890.50,
+            "Networking": 120.30,
+        },
+        "frontend": {
+            "Azure Static Web Apps": 45.00,
+            "Azure CDN": 230.40,
+            "Application Insights": 89.20,
+        }
+    }
+    
+    if team not in base_costs:
+        available = list(base_costs.keys())
+        return {"error": f"Zespół '{team}' nie znaleziony. Dostępne: {available}"}
+    
+    services = base_costs[team]
+    total = sum(services.values())
+    
+    # Symulacja trendu
+    multipliers = {
+        "current_month": 1.0,
+        "last_month": 0.87,
+        "last_90_days": 2.71
+    }
+    
+    multiplier = multipliers.get(period, 1.0)
+    
+    result = {
+        "team": team,
+        "period": period,
+        "total_usd": round(total * multiplier, 2),
+        "breakdown_usd": {k: round(v * multiplier, 2) for k, v in services.items()},
+        "currency": "USD",
+        "report_date": datetime.utcnow().isoformat() + "Z",
+    }
+    
+    if period == "current_month":
+        last_month_total = total * 0.87
+        change_pct = ((total - last_month_total) / last_month_total) * 100
+        result["vs_last_month_pct"] = round(change_pct, 1)
+        
+        if change_pct > 20:
+            result["alert"] = f"⚠️ Koszty wzrosły o {change_pct:.1f}% vs poprzedni miesiąc. Zalecana analiza."
+        elif change_pct < -10:
+            result["alert"] = f"✅ Koszty spadły o {abs(change_pct):.1f}% vs poprzedni miesiąc."
+    
+    return result
+
+
+@mcp.tool
+def list_apim_apis(
+    environment: str = "production",
+    status_filter: str = "all"
+) -> dict:
+    """
+    Listuje API opublikowane w Azure API Management.
+    
+    Pokazuje dostępne API, ich wersje i status.
+    
+    Args:
+        environment: Środowisko: 'production', 'staging', 'dev'
+        status_filter: Filtr statusu: 'all', 'active', 'deprecated'
+    
+    Returns:
+        Dict z listą API i ich metadanymi
+    """
+    apis = [
+        {"name": "Platform API", "version": "v3.2", "status": "active", "calls_today": 45231},
+        {"name": "User Management API", "version": "v2.0", "status": "active", "calls_today": 12847},
+        {"name": "Notification API", "version": "v1.5", "status": "active", "calls_today": 8934},
+        {"name": "Legacy Auth API", "version": "v1.0", "status": "deprecated", "calls_today": 234},
+        {"name": "Reports API", "version": "v2.1", "status": "active", "calls_today": 3456},
+        {"name": "Webhook API", "version": "v1.0", "status": "deprecated", "calls_today": 0},
+    ]
+    
+    if status_filter != "all":
+        apis = [a for a in apis if a["status"] == status_filter]
+    
+    return {
+        "environment": environment,
+        "total_apis": len(apis),
+        "apis": apis,
+        "checked_at": datetime.utcnow().isoformat() + "Z",
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# RESOURCES — dane tylko do odczytu, agent je czyta jak "pliki"
+# ═══════════════════════════════════════════════════════════════════════════
+
+@mcp.resource("platform://runbooks/incident-response")
+def get_incident_runbook() -> str:
+    """Runbook procedury obsługi incydentów P1/P2."""
+    return """
+# INCIDENT RESPONSE RUNBOOK — Platform Engineering
+
+## P1 (Krytyczny — SLA 15 min response)
+1. T+0: Alert w PagerDuty → bridge call automatyczny
+2. T+5: Initial triage — sprawdź APIM health, AKS status, Error rate
+3. T+15: Komunikat do stakeholderów (Teams #incidents)
+4. T+30: War room jeśli brak rozwiązania
+5. T+2h: Status update co 30 minut
+6. Resolution: Post-mortem obowiązkowy w 48h
+
+## P2 (Wysoki — SLA 1h response)  
+1. Assign do on-call engineera
+2. Sprawdź dependencies i downstream impact
+3. Update ticket co godzinę
+4. Post-mortem opcjonalny (obowiązkowy przy powtórzeniu)
+
+## Narzędzia diagnostyczne
+- Azure Monitor: https://portal.azure.com/#blade/Microsoft_Azure_Monitoring
+- APIM Analytics: https://apim-prod.azure-api.net/analytics  
+- AKS Dashboard: kubectl get pods --all-namespaces
+- Grafana: https://grafana.firma.com
+"""
+
+@mcp.resource("platform://config/cost-centers")
+def get_cost_centers() -> str:
+    """Aktualny mapping zespołów do cost centers."""
+    config = {
+        "cost_centers": {
+            "platform-engineering": "CC-001",
+            "data-team": "CC-002", 
+            "frontend": "CC-003",
+            "ml-team": "CC-004",
+        },
+        "budget_limits_usd": {
+            "platform-engineering": 8000,
+            "data-team": 12000,
+            "frontend": 2000,
+            "ml-team": 15000,
+        },
+        "alert_threshold_pct": 80,
+        "last_updated": "2026-01-15"
+    }
+    return json.dumps(config, indent=2, ensure_ascii=False)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PROMPTS — szablony dla użytkownika
+# ═══════════════════════════════════════════════════════════════════════════
+
+@mcp.prompt()
+def daily_platform_review() -> str:
+    """Szablon codziennego przeglądu stanu platformy."""
+    return """Przeprowadź codzienny przegląd platformy Platform Engineering:
+
+1. Sprawdź health APIM w środowisku production
+2. Sprawdź status klastra AKS aks-platform-prod  
+3. Sprawdź raport kosztów dla platform-engineering za current_month
+4. Zidentyfikuj wszelkie anomalie lub problemy
+5. Podaj podsumowanie w formacie:
+   - STATUS: (zielony/żółty/czerwony)
+   - PROBLEMY: (lista lub "brak")
+   - REKOMENDACJE: (lista działań lub "brak")
+   - KOSZTY: (trend vs poprzedni miesiąc)"""
+
+
+@mcp.prompt()
+def incident_investigation(service: str, symptoms: str) -> str:
+    """Szablon analizy incydentu dla konkretnej usługi."""
+    return f"""Przeprowadź analizę incydentu dla usługi: {service}
+
+Zgłoszone symptomy: {symptoms}
+
+Kroki:
+1. Sprawdź health serwisu {service}
+2. Sprawdź status AKS jeśli dotyczy
+3. Zidentyfikuj możliwe przyczyny na podstawie metryk
+4. Oceń severity (P1/P2/P3) zgodnie z kryterami:
+   - P1: produkcja niedostępna lub degradacja >20%
+   - P2: znacząca degradacja, workaround możliwy
+   - P3: minor issue, brak wpływu na użytkowników
+5. Jeśli P1 lub P2 — utwórz incydent w systemie
+6. Podaj rekomendowane następne kroki"""
+
+
+# ─── URUCHOMIENIE ─────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    print("🚀 Platform Engineering MCP Server")
+    print("   Endpoint: http://localhost:8000/mcp")
+    print("   Transport: streamable-http (wymagany dla Foundry Agent)")
+    print()
+    print("   Dostępne narzędzia:")
+    print("   - get_apim_health(environment)")
+    print("   - get_aks_cluster_status(cluster_name)")
+    print("   - create_incident(title, description, severity, affected_service)")
+    print("   - get_cost_report(team, period)")
+    print("   - list_apim_apis(environment, status_filter)")
+    print()
+    print("   Zatrzymaj: Ctrl+C")
+    
+    mcp.run(
+        transport="streamable-http",
+        host="0.0.0.0",
+        port=8000,
+        path="/mcp"
+    )
+```
+
+---
+
+### Ćwiczenie 2 — Test serwera lokalnie
+
+**`14_mcp_server_test.py`**
+
+Uruchom to w **osobnym terminalu** gdy serwer z Ćwiczenia 1 działa.
+
+```python
+"""
+Ćwiczenie 2: Test MCP servera lokalnie przez FastMCP Client.
+
+Uruchom najpierw: python 13_mcp_server_platform.py
+Następnie w nowym terminalu: python 14_mcp_server_test.py
+
+To pokazuje jak każdy MCP client może połączyć się z serwerem.
+"""
+
+import asyncio
+import json
+from fastmcp import Client
+
+
+async def test_mcp_server():
+    """Testuje wszystkie tools naszego serwera."""
+    
+    server_url = "http://localhost:8000/mcp"
+    
+    print(f"🔌 Łączę z MCP serverem: {server_url}")
+    print("=" * 60)
+    
+    async with Client(server_url) as client:
+        
+        # ── Odkrywanie serwera ─────────────────────────────────────
+        print("\n📋 ODKRYWANIE SERWERA")
+        print("-" * 40)
+        
+        tools = await client.list_tools()
+        print(f"Dostępne narzędzia ({len(tools)}):")
+        for tool in tools:
+            print(f"  🔧 {tool.name}")
+            print(f"     {tool.description[:80]}...")
+        
+        resources = await client.list_resources()
+        print(f"\nDostępne zasoby ({len(resources)}):")
+        for res in resources:
+            print(f"  📄 {res.uri}")
+        
+        prompts = await client.list_prompts()
+        print(f"\nDostępne prompty ({len(prompts)}):")
+        for p in prompts:
+            print(f"  💬 {p.name}")
+        
+        # ── Test 1: APIM Health ────────────────────────────────────
+        print("\n\n🔍 TEST 1: APIM Health (production)")
+        print("-" * 40)
+        
+        result = await client.call_tool(
+            "get_apim_health",
+            {"environment": "production"}
+        )
+        data = json.loads(result[0].text) if result else {}
+        
+        print(f"Status:        {data.get('status', 'N/A').upper()}")
+        print(f"Availability:  {data.get('availability_pct')}%")
+        print(f"Avg Latency:   {data.get('avg_latency_ms')} ms")
+        print(f"Error Rate:    {data.get('error_rate_pct')}%")
+        print(f"RPM:           {data.get('requests_per_minute')}")
+        print(f"Rekomendacja:  {data.get('recommendation')}")
+        
+        # ── Test 2: APIM Staging (degraded) ───────────────────────
+        print("\n\n🔍 TEST 2: APIM Health (staging — degraded)")
+        print("-" * 40)
+        
+        result = await client.call_tool(
+            "get_apim_health",
+            {"environment": "staging"}
+        )
+        data = json.loads(result[0].text) if result else {}
+        print(f"Status:        {data.get('status', 'N/A').upper()}")
+        print(f"Error Rate:    {data.get('error_rate_pct')}% ← PODWYŻSZONY")
+        print(f"Rekomendacja:  {data.get('recommendation')}")
+        
+        # ── Test 3: AKS Status ─────────────────────────────────────
+        print("\n\n🔍 TEST 3: AKS Cluster Status")
+        print("-" * 40)
+        
+        result = await client.call_tool(
+            "get_aks_cluster_status",
+            {"cluster_name": "aks-platform-prod"}
+        )
+        data = json.loads(result[0].text) if result else {}
+        
+        print(f"Klaster:       {data.get('cluster_name')}")
+        print(f"Kubernetes:    {data.get('kubernetes_version')}")
+        print(f"Status:        {data.get('health', 'N/A').upper()}")
+        print(f"Pody:          {data.get('running_pods')}/{data.get('total_pods')} running")
+        
+        issues = data.get("issues", [])
+        if issues:
+            print(f"⚠️  Problemy:")
+            for issue in issues:
+                print(f"   - {issue}")
+        else:
+            print("✅ Brak problemów")
+        
+        # ── Test 4: Tworzenie incydentu ────────────────────────────
+        print("\n\n🔍 TEST 4: Tworzenie incydentu P2")
+        print("-" * 40)
+        
+        result = await client.call_tool(
+            "create_incident",
+            {
+                "title": "APIM staging - podwyższony error rate (1.83%)",
+                "description": "Staging APIM wykazuje error rate 1.83% i latency 289ms. "
+                               "Sprawdzono po automatycznym alercie z Prometheus.",
+                "severity": "P2",
+                "affected_service": "APIM-staging",
+                "team": "platform-engineering"
+            }
+        )
+        data = json.loads(result[0].text) if result else {}
+        
+        print(f"Incident ID:   {data.get('incident_id')}")
+        print(f"Severity:      {data.get('severity')}")
+        print(f"Przypisany:    {data.get('assigned_to')}")
+        print(f"Response SLA:  {data.get('expected_response')}")
+        print(f"War Room:      {data.get('war_room_url')}")
+        
+        # ── Test 5: Raport kosztów ─────────────────────────────────
+        print("\n\n🔍 TEST 5: Raport kosztów")
+        print("-" * 40)
+        
+        result = await client.call_tool(
+            "get_cost_report",
+            {"team": "platform-engineering", "period": "current_month"}
+        )
+        data = json.loads(result[0].text) if result else {}
+        
+        print(f"Zespół:        {data.get('team')}")
+        print(f"Total (USD):   ${data.get('total_usd')}")
+        print(f"vs Poprzedni:  {data.get('vs_last_month_pct', 'N/A')}%")
+        print("Breakdown:")
+        for service, cost in data.get("breakdown_usd", {}).items():
+            print(f"  {service:<25} ${cost}")
+        
+        if data.get("alert"):
+            print(f"\n{data['alert']}")
+        
+        # ── Test 6: Resource ───────────────────────────────────────
+        print("\n\n🔍 TEST 6: Odczyt zasobu (runbook)")
+        print("-" * 40)
+        
+        resource_content = await client.read_resource(
+            "platform://runbooks/incident-response"
+        )
+        # Pokaż pierwsze 300 znaków
+        text = resource_content[0].text if resource_content else ""
+        print(text[:400] + "..." if len(text) > 400 else text)
+        
+        # ── Test 7: Prompt ─────────────────────────────────────────
+        print("\n\n🔍 TEST 7: Pobierz prompt dzienny przegląd")
+        print("-" * 40)
+        
+        prompt_result = await client.get_prompt("daily_platform_review", {})
+        for msg in prompt_result.messages:
+            print(f"[{msg.role.upper()}]: {msg.content.text[:300]}...")
+    
+    print("\n\n✅ Wszystkie testy zakończone pomyślnie!")
+
+
+if __name__ == "__main__":
+    asyncio.run(test_mcp_server())
+```
+
+---
+
+### Ćwiczenie 3 — Foundry Agent z publicznym MCP Serverem
+
+Foundry Agent Service wymaga **publicznie dostępnego** MCP endpoint. W tym ćwiczeniu używamy publicznego serwera Microsoft Learn MCP — nie musisz nic hostować.
+
+**`15_mcp_agent_public.py`**
+
+```python
+"""
+Ćwiczenie 3: Foundry Agent połączony z publicznym MCP Serverem.
+
+Używamy Microsoft Learn MCP Server — publiczny endpoint który
+eksponuje narzędzia do przeszukiwania dokumentacji Microsoft.
+URL: https://learn.microsoft.com/api/mcp
+
+Ten serwer nie wymaga autentykacji — idealny do nauki.
+
+W produkcji: Twój serwer z Ćwiczenia 1 musiałby być hostowany
+na Azure Container Apps z publicznym HTTPS endpoint.
+
+Wymagania: az login + PROJECT_ENDPOINT w .env
+"""
+
+import os
+import time
+from dotenv import load_dotenv
+from azure.identity import DefaultAzureCredential
+from azure.ai.projects import AIProjectClient
+from azure.ai.agents.models import (
+    McpTool,
+    RequiredMcpToolCall,
+    SubmitToolApprovalAction,
+    ToolApproval,
+    ListSortOrder,
+)
+
+load_dotenv()
+
+# ─── KLIENT ────────────────────────────────────────────────────────────────
+
+project_client = AIProjectClient(
+    endpoint=os.environ["PROJECT_ENDPOINT"],
+    credential=DefaultAzureCredential(),
+)
+
+
+def create_mcp_agent():
+    """
+    Tworzy agenta z narzędziem MCP podłączonym do Microsoft Learn.
+    
+    McpTool przyjmuje:
+    - server_label: unikalny identyfikator serwera w kontekście agenta
+    - server_url: endpoint MCP serwera (musi być HTTPS i publicznie dostępny)
+    - allowed_tools: opcjonalna lista narzędzi (None = wszystkie dostępne)
+    """
+    
+    # Konfiguracja narzędzia MCP
+    mcp_tool = McpTool(
+        server_label="microsoft_learn",
+        server_url="https://learn.microsoft.com/api/mcp",
+        allowed_tools=["microsoft_docs_search"],  # Tylko to narzędzie
+    )
+    
+    print(f"🔧 MCP Server: {mcp_tool.server_label}")
+    print(f"   URL: {mcp_tool.server_url}")
+    print(f"   Narzędzia: {mcp_tool.allowed_tools}")
+    
+    # Utwórz agenta — tools=mcp_tool.definitions rejestruje narzędzia MCP
+    agent = project_client.agents.create_agent(
+        model=os.environ["MODEL_DEPLOYMENT_NAME"],
+        name="azure-docs-assistant",
+        instructions="""Jesteś ekspertem od dokumentacji Microsoft Azure.
+        
+Używaj narzędzia microsoft_docs_search do wyszukiwania aktualnej dokumentacji.
+ZAWSZE przeszukaj dokumentację zanim odpiszesz — nie polegaj tylko na swojej wiedzy.
+Cytuj źródła: link do docs.microsoft.com lub learn.microsoft.com.
+Odpowiadaj po polsku, ale zachowaj angielskie nazwy techniczne (APIM, AKS, MCP).
+Bądź konkretny — podawaj przykłady konfiguracji gdy to możliwe.""",
+        tools=mcp_tool.definitions,
+    )
+    
+    print(f"\n✅ Agent: {agent.id} ({agent.name})")
+    return agent, mcp_tool
+
+
+def run_with_mcp_approval(agent_id: str, thread_id: str, mcp_tool: McpTool) -> str:
+    """
+    Uruchamia agenta z obsługą MCP approval workflow.
+    
+    MCP APPROVAL — ważna koncepcja:
+    Domyślnie Foundry wymaga zatwierdzenia każdego wywołania MCP tool.
+    Możesz to zmienić przez set_approval_mode("never").
+    
+    Approval workflow:
+    1. Agent chce wywołać MCP tool → run.status = "requires_action"
+    2. Twój kod patrzy na tool_calls — jakie narzędzie, jakie argumenty
+    3. Zatwierdzasz (approve=True) lub odrzucasz (approve=False)
+    4. Agent kontynuuje z wynikiem
+    
+    W tym przykładzie: auto-approve wszystko (approve=True zawsze).
+    W produkcji: mógłbyś np. blokować create_incident bez ręcznego potwierdzenia.
+    """
+    
+    # set_approval_mode("never") — wyłącza wymóg zatwierdzania
+    # Zakomentuj żeby zobaczyć approval flow w akcji
+    mcp_tool.set_approval_mode("never")
+    
+    # KLUCZOWE: tool_resources przekazujemy przy każdym run — nie przy tworzeniu agenta
+    # Tu przekazujesz headers autentykacyjne (dla Microsoft Learn: brak wymagań)
+    run = project_client.agents.runs.create(
+        thread_id=thread_id,
+        agent_id=agent_id,
+        tool_resources=mcp_tool.resources
+    )
+    
+    print(f"   Run ID: {run.id}")
+    
+    # Polling z obsługą requires_action
+    while run.status in ["queued", "in_progress", "requires_action"]:
+        time.sleep(1)
+        run = project_client.agents.runs.get(
+            thread_id=thread_id,
+            run_id=run.id
+        )
+        print(f"   Status: {run.status}")
+        
+        # Jeśli approval wymagany (gdy approval_mode != "never")
+        if run.status == "requires_action" and isinstance(
+            run.required_action, SubmitToolApprovalAction
+        ):
+            tool_calls = run.required_action.submit_tool_approval.tool_calls
+            
+            approvals = []
+            for call in tool_calls:
+                if isinstance(call, RequiredMcpToolCall):
+                    print(f"   ✋ Approval wymagany: {call.name}({call.arguments[:100]}...)")
+                    
+                    # Tutaj możesz dodać custom logikę zatwierdzania
+                    # np. zawsze odrzucaj "delete_" operations
+                    should_approve = not call.name.startswith("delete_")
+                    
+                    approvals.append(ToolApproval(
+                        tool_call_id=call.id,
+                        approve=should_approve,
+                        headers=mcp_tool.headers,  # Przekaż headers autentykacyjne
+                    ))
+                    
+                    if should_approve:
+                        print(f"   ✅ Zatwierdzone: {call.name}")
+                    else:
+                        print(f"   ❌ Odrzucone: {call.name} (delete operations blocked)")
+            
+            if approvals:
+                run = project_client.agents.runs.submit_tool_outputs(
+                    thread_id=thread_id,
+                    run_id=run.id,
+                    tool_approvals=approvals
+                )
+    
+    if run.status == "failed":
+        return f"❌ Run failed: {run.last_error}"
+    
+    return run.status
+
+
+def ask_with_mcp(agent, mcp_tool: McpTool, question: str, thread_id: str = None) -> tuple:
+    """Zadaje pytanie agentowi używającemu MCP tools."""
+    
+    if thread_id is None:
+        thread = project_client.agents.threads.create()
+        thread_id = thread.id
+    
+    project_client.agents.messages.create(
+        thread_id=thread_id,
+        role="user",
+        content=question
+    )
+    
+    print(f"\n⚙️  Przetwarzam z MCP: '{question[:60]}...'")
+    
+    status = run_with_mcp_approval(agent.id, thread_id, mcp_tool)
+    
+    messages = project_client.agents.messages.list(
+        thread_id=thread_id,
+        order=ListSortOrder.DESCENDING
+    )
+    
+    for msg in messages.data:
+        if msg.role == "assistant":
+            text = ""
+            for block in msg.content:
+                if hasattr(block, "text"):
+                    text += block.text.value
+            return text, thread_id
+    
+    return "Brak odpowiedzi", thread_id
+
+
+# ─── DEMONSTRACJA ──────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    
+    agent, mcp_tool = create_mcp_agent()
+    
+    print("\n" + "="*60)
+    print("🧠 AZURE DOCS ASSISTANT (z MCP: Microsoft Learn)")
+    print("="*60)
+    
+    pytania = [
+        "Czym jest Azure API Management i do czego służy rate limiting?",
+        "Jakie są najnowsze możliwości Azure AI Search w zakresie vector search?",
+        "Jak skonfigurować managed identity dla AKS klastra?",
+    ]
+    
+    thread_id = None
+    
+    for i, pytanie in enumerate(pytania, 1):
+        print(f"\n[{i}/3] Pytanie: {pytanie}")
+        print("-" * 50)
+        
+        odpowiedz, thread_id = ask_with_mcp(agent, mcp_tool, pytanie, thread_id)
+        print(f"\n🤖 Odpowiedź:\n{odpowiedz}")
+        print()
+    
+    # Cleanup
+    project_client.agents.delete_agent(agent.id)
+    print("\n🗑️  Agent usunięty")
+    print(f"💾 Thread ID: {thread_id}")
+```
+
+---
+
+## 🏢 Scenariusz Enterprise — MCP w architekturze platformy
+
+```
+ENTERPRISE MCP ECOSYSTEM — jak to wygląda docelowo:
+
+┌─────────────────────────────────────────────────────────────────┐
+│                   FOUNDRY AGENT SERVICE                         │
+│                                                                 │
+│   Platform Engineering Agent                                    │
+│   ┌──────────────────────────────────────────────────────────┐  │
+│   │ tools:                                                   │  │
+│   │  - MCP: platform-tools (Twój serwer → Azure Functions)   │  │
+│   │  - MCP: github (GitHub MCP Server)                       │  │
+│   │  - MCP: microsoft-learn (docs search)                    │  │
+│   │  - AzureAISearchTool (knowledge base)                    │  │
+│   │  - FunctionTool (custom calculations)                    │  │
+│   └──────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────┘
+
+Jeden agent, wiele źródeł wiedzy i możliwości akcji.
+Użytkownik pyta: "Czy mamy jakieś P2 incydenty i co mówi runbook?"
+Agent:
+  1. Sprawdza incydenty → MCP: platform-tools.get_incidents()
+  2. Szuka w knowledge base → AzureAISearchTool (runbook docs)
+  3. Odpowiada z danymi z obu źródeł + cytaty
+```
+
+---
+
+## 📝 Zadania samodzielne
+
+**Zadanie A — Nowy tool na serwerze:** Dodaj do `13_mcp_server_platform.py` narzędzie `get_deployment_history(service: str, last_n: int = 5)` które zwraca historię ostatnich deploymentów dla danego serwisu. Dodaj symulowane dane dla APIM i AKS.
+
+**Zadanie B — Approval logic:** W `15_mcp_agent_public.py` zmień `set_approval_mode("never")` na ręczne zatwierdzanie. Obserwuj jak wygląda `requires_action` flow. Dodaj logikę która loguje nazwę wywołanego narzędzia i jego argumenty przed zatwierdzeniem.
+
+**Zadanie C — Prompt engineering dla MCP:** Zmień `instructions` agenta z Ćwiczenia 3 żeby zawsze cytował dokładny URL źródła z Microsoft Learn. Sprawdź czy odpowiedzi zawierają linki.
+
+**Zadanie D — Porównanie:** Zadaj to samo pytanie techniczne przez: (1) `10_rag_manual.py` z Dnia 4, (2) agenta z MCP Microsoft Learn. Która odpowiedź jest lepsza? Bardziej aktualna? Bardziej konkretna?
+
+---
+
+## 🤔 Pytania refleksyjne
+
+1. **Security i MCP approval** — dlaczego domyślnie Foundry wymaga zatwierdzania każdego wywołania MCP? W jakim scenariuszu enterprise NIE wyłączyłbyś approval mode nawet kosztem wygody?
+
+2. **Headers per-run** — zauważ że `tool_resources` (z headerami) przekazujesz przy **każdym run**, nie przy tworzeniu agenta. Dlaczego? Co to mówi o bezpieczeństwie i rotacji kluczy?
+
+3. **MCP vs OpenAPI** — Foundry ma też OpenAPI tool. Kiedy wolisz MCP, a kiedy OpenAPI spec? Co jest trudniejszego w utrzymaniu każdego z podejść?
+
+4. **Lokalny vs zdalny serwer** — Twój serwer z Ćwiczenia 1 działa lokalnie. Foundry wymaga publicznego endpoint. Co byłyby 3 główne zmiany przy przenoszeniu go na Azure Functions? (pomyśl o autentykacji, HTTPS, monitoringu)
+
+---
+
+## 📚 Oficjalna dokumentacja
+
+- [MCP w Foundry Agent Service](https://learn.microsoft.com/en-us/azure/ai-foundry/agents/how-to/tools-classic/model-context-protocol?view=foundry-classic)
+- [Kod przykłady MCP](https://learn.microsoft.com/en-us/azure/ai-foundry/agents/how-to/tools-classic/model-context-protocol-samples?view=foundry-classic)
+- [FastMCP dokumentacja](https://gofastmcp.com)
+- [MCP oficjalna spec](https://modelcontextprotocol.io)
+- [Build MCP Server na Azure Functions](https://learn.microsoft.com/en-us/azure/ai-foundry/mcp/build-your-own-mcp-server?view=foundry)
+
+---
+
+## 🚀 Co robisz jutro (Dzień 6)
+
+Dzień 6 to **AI Gateway — Azure APIM jako kontroler ruchu AI**. Wiesz już jak zarządzać APIM z perspektywy backendowej — teraz zobaczysz jak APIM staje się warstwą governance nad Foundry i OpenAI: rate limiting tokenów, routing między modelami, centralne logowanie kosztów. To jest architektura której pracodawcy szukają u senior Azure Architect — połączenie Twojej wiedzy APIM z AI.
+
+---
+
+## ⏱️ Szacowany czas
+
+| Etap | Czas |
+|---|---|
+| Teoria MCP + architektura | 45 min |
+| Setup środowiska | 15 min |
+| Ćwiczenie 1 — własny MCP Server | 50 min |
+| Ćwiczenie 2 — test lokalny | 30 min |
+| Ćwiczenie 3 — Agent + publiczny MCP | 35 min |
+| Zadania samodzielne | 45 min |
+| **Łącznie** | **~3.5h** |
