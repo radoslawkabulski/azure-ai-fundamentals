@@ -1,0 +1,31 @@
+# Terraform state — nigdy nie commituj!
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+
+# Plan files
+tfplan
+*.tfplan
+
+# Terraform directory
+.terraform/
+.terraform.lock.hcl
+
+# Zmienne z sekretami — skopiuj terraform.tfvars do *.local i nie commituj
+*.tfvars.local
+*secret*
+*secrets*
+
+# Override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Crash logs
+crash.log
+crash.*.log
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,223 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "Azure OpenAI Chat Completions",
+    "description": "Azure OpenAI Service API — Chat Completions endpoint",
+    "version": "2024-10-21"
+  },
+  "servers": [
+    {
+      "url": "https://placeholder.openai.azure.com/openai",
+      "description": "Azure OpenAI (zastąpione przez APIM backend policy)"
+    }
+  ],
+  "paths": {
+    "/deployments/{deployment-id}/chat/completions": {
+      "post": {
+        "operationId": "ChatCompletions_Create",
+        "summary": "Creates a completion for the chat message",
+        "description": "Creates a model response for the given chat conversation. Compatible with OpenAI Chat Completions API.",
+        "parameters": [
+          {
+            "name": "deployment-id",
+            "in": "path",
+            "required": true,
+            "description": "Deployment ID modelu (np. gpt-4o-mini)",
+            "schema": {
+              "type": "string",
+              "example": "gpt-4o-mini"
+            }
+          },
+          {
+            "name": "api-version",
+            "in": "query",
+            "required": true,
+            "description": "Wersja API Azure OpenAI",
+            "schema": {
+              "type": "string",
+              "example": "2024-10-21"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["messages"],
+                "properties": {
+                  "messages": {
+                    "type": "array",
+                    "description": "Lista wiadomości w konwersacji",
+                    "items": {
+                      "type": "object",
+                      "required": ["role", "content"],
+                      "properties": {
+                        "role": {
+                          "type": "string",
+                          "enum": ["system", "user", "assistant"],
+                          "description": "Rola nadawcy wiadomości"
+                        },
+                        "content": {
+                          "type": "string",
+                          "description": "Treść wiadomości"
+                        }
+                      }
+                    }
+                  },
+                  "max_tokens": {
+                    "type": "integer",
+                    "description": "Maksymalna liczba tokenów w odpowiedzi",
+                    "example": 500
+                  },
+                  "temperature": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 2,
+                    "description": "Temperatura próbkowania (0 = deterministyczny, 2 = losowy)",
+                    "example": 0.7
+                  },
+                  "stream": {
+                    "type": "boolean",
+                    "description": "Czy streamować odpowiedź",
+                    "default": false
+                  }
+                }
+              },
+              "example": {
+                "messages": [
+                  {
+                    "role": "system",
+                    "content": "You are a helpful Azure expert assistant."
+                  },
+                  {
+                    "role": "user",
+                    "content": "Czym jest Azure API Management?"
+                  }
+                ],
+                "max_tokens": 500,
+                "temperature": 0.7
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Odpowiedź modelu",
+            "headers": {
+              "x-request-id": {
+                "schema": { "type": "string" },
+                "description": "Unikalny ID requestu z APIM Gateway"
+              },
+              "x-ratelimit-remaining-tokens": {
+                "schema": { "type": "integer" },
+                "description": "Pozostałe tokeny w bieżącym oknie rate limit"
+              },
+              "x-tokens-consumed": {
+                "schema": { "type": "integer" },
+                "description": "Tokeny zużyte przez ten request"
+              },
+              "x-cache-status": {
+                "schema": {
+                  "type": "string",
+                  "enum": ["HIT", "MISS"]
+                },
+                "description": "Czy odpowiedź pochodzi z semantic cache"
+              },
+              "x-tier": {
+                "schema": { "type": "string" },
+                "description": "Tier subskrypcji (enterprise/premium/standard/dev)"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "Unikalny ID odpowiedzi"
+                    },
+                    "object": {
+                      "type": "string",
+                      "example": "chat.completion"
+                    },
+                    "created": {
+                      "type": "integer",
+                      "description": "Unix timestamp utworzenia"
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Użyty model"
+                    },
+                    "choices": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "index": { "type": "integer" },
+                          "message": {
+                            "type": "object",
+                            "properties": {
+                              "role": { "type": "string" },
+                              "content": { "type": "string" }
+                            }
+                          },
+                          "finish_reason": { "type": "string" }
+                        }
+                      }
+                    },
+                    "usage": {
+                      "type": "object",
+                      "properties": {
+                        "prompt_tokens": { "type": "integer" },
+                        "completion_tokens": { "type": "integer" },
+                        "total_tokens": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Token rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "tier": { "type": "string" },
+                        "type": { "type": "string" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apimSubscriptionKey": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apimSubscriptionKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Ocp-Apim-Subscription-Key"
+      }
+    }
+  }
+}

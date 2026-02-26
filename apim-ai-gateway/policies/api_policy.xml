@@ -1,0 +1,270 @@
+<!--
+=============================================================================
+APIM AI GATEWAY — policies/api_policy.xml
+Polityka stosowana na poziomie całego API (all operations).
+
+Zmienne wstrzykiwane przez Terraform templatefile():
+  - openai_backend_id     : nazwa backendu APIM do OpenAI chat
+  - embeddings_backend_id : nazwa backendu APIM do embeddings
+  - deployment_name       : nazwa modelu (np. gpt-4o-mini)
+  - api_version           : wersja API OpenAI (np. 2024-10-21)
+  - environment           : dev | staging | prod
+
+KOLEJNOŚĆ PRZETWARZANIA INBOUND:
+  1. Token rate limit (odrzuć zanim cokolwiek zrobisz — najtaniej)
+  2. Cache lookup (może zaoszczędzić wywołanie backendu)
+  3. Managed Identity auth (token do OpenAI)
+  4. Routing do backendu
+=============================================================================
+-->
+
+<policies>
+
+  <!-- ===================================================================
+       INBOUND — przetwarzanie requestu przed wysłaniem do backendu
+       =================================================================== -->
+  <inbound>
+    <base />
+
+    <!-- -------------------------------------------------------------------
+         BLOK 1: TIERED TOKEN RATE LIMITING
+         Limit różni się na podstawie nazwy produktu APIM.
+         Produkt jest przypisany do klucza subskrypcji klienta.
+         ------------------------------------------------------------------- -->
+    <set-variable name="tokenTier" value="@{
+      string product = context.Product?.Name ?? "";
+      if (product.Contains("enterprise")) return "enterprise";
+      if (product.Contains("premium"))    return "premium";
+      if (product.Contains("standard"))   return "standard";
+      return "dev";
+    }" />
+
+    <set-variable name="tpmLimit" value="@{
+      string tier = context.Variables.GetValueOrDefault<string>("tokenTier", "dev");
+      switch (tier) {
+        case "enterprise": return 50000;
+        case "premium":    return 10000;
+        case "standard":   return 3000;
+        default:           return 500;
+      }
+    }" />
+
+    <!--
+      azure-openai-token-limit: limituje tokeny per subskrypcja.
+      counter-key: klucz licznika — tu Subscription ID (per aplikacja).
+      estimate-prompt-tokens="true": APIM liczy tokeny promptu na wejściu.
+        Jeśli szacunek > limit → 429 bez kosztownego wywołania backendu.
+      remaining-tokens-header-name: nagłówek z pozostałymi tokenami (info dla klienta).
+    -->
+    <azure-openai-token-limit
+      counter-key="@(context.Subscription.Id)"
+      tokens-per-minute="@(Convert.ToInt32(context.Variables["tpmLimit"]))"
+      estimate-prompt-tokens="true"
+      remaining-tokens-header-name="x-ratelimit-remaining-tokens"
+      remaining-tokens-variable-name="remainingTokens"
+      tokens-consumed-header-name="x-tokens-consumed"
+      tokens-consumed-variable-name="tokensConsumed" />
+
+    <!-- -------------------------------------------------------------------
+         BLOK 2: REQUEST METADATA — wyciągnij z nagłówków, zapisz w zmiennych
+         Klient powinien wysyłać x-team-id i x-app-id dla traceability.
+         ------------------------------------------------------------------- -->
+    <set-variable name="requestTeam"
+      value="@(context.Request.Headers.GetValueOrDefault("x-team-id", "unknown"))" />
+    <set-variable name="requestApp"
+      value="@(context.Request.Headers.GetValueOrDefault("x-app-id", context.Subscription.Id))" />
+    <set-variable name="requestUser"
+      value="@(context.Request.Headers.GetValueOrDefault("x-user-id", "anonymous"))" />
+    <set-variable name="requestId"
+      value="@(context.RequestId.ToString())" />
+
+    <!-- -------------------------------------------------------------------
+         BLOK 3: SEMANTIC CACHE LOOKUP
+         Sprawdza Redis czy semantycznie podobny prompt był już odpowiedni.
+         Tylko dla tierów >= standard (nie dla dev — oszczędność na Redis).
+
+         score-threshold: próg odległości wektorowej (niższy = bardziej rygorystyczny)
+           0.02 = tylko prawie identyczne prompty
+           0.05 = dobry balance (rekomendowany dla FAQ/dokumentacja)
+           0.10 = agresywny (może zwrócić mniej dokładne odpowiedzi)
+
+         WYMAGA: Azure Managed Redis z RediSearch podłączony do APIM.
+         Jeśli Redis niedostępny → polityka jest pomijana (brak błędu).
+         ------------------------------------------------------------------- -->
+    <choose>
+      <when condition="@(context.Variables.GetValueOrDefault<string>("tokenTier", "dev") != "dev")">
+        <llm-semantic-cache-lookup
+          score-threshold="0.05"
+          embeddings-backend-id="${embeddings_backend_id}"
+          embeddings-backend-auth="system-assigned">
+          <!--
+            vary-by: różnicuje cache per subskrypcja.
+            Usuń aby dzielić cache między wszystkimi klientami (ryzyko data leak!).
+          -->
+          <vary-by>@(context.Subscription.Id)</vary-by>
+        </llm-semantic-cache-lookup>
+      </when>
+    </choose>
+
+    <!-- -------------------------------------------------------------------
+         BLOK 4: MANAGED IDENTITY AUTH DO OPENAI
+         Pobiera token AAD i dodaje jako Authorization header.
+         APIM używa SystemAssigned Managed Identity (skonfigurowanej w Terraform).
+         Żaden klucz API nie jest potrzebny w kodzie aplikacji.
+         ------------------------------------------------------------------- -->
+    <authentication-managed-identity
+      resource="https://cognitiveservices.azure.com"
+      output-token-variable-name="msi-access-token"
+      ignore-error="false" />
+
+    <set-header name="Authorization" exists-action="override">
+      <value>@("Bearer " + (string)context.Variables["msi-access-token"])</value>
+    </set-header>
+
+    <!-- Usuń klucz subskrypcji APIM z requestu do backendu -->
+    <set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />
+
+    <!-- -------------------------------------------------------------------
+         BLOK 5: ROUTING DO BACKENDU OPENAI
+         set-backend-service kieruje request do zdefiniowanego backendu APIM.
+         Polityka przepisuje URL na właściwy endpoint deploymentu.
+         ------------------------------------------------------------------- -->
+    <set-backend-service backend-id="${openai_backend_id}" />
+
+    <!--
+      Przepisz URL:
+      Request przychodzi na: /openai/deployments/{deployment}/chat/completions?api-version=X
+      Backend OpenAI oczekuje tego samego — bez zmian URL poza base.
+      Dodaj api-version jeśli brakuje w query stringu.
+    -->
+    <set-query-parameter name="api-version" exists-action="skip">
+      <value>${api_version}</value>
+    </set-query-parameter>
+
+    <!-- Correlation ID dla traceability przez wszystkie systemy -->
+    <set-header name="x-correlation-id" exists-action="override">
+      <value>@(context.Variables.GetValueOrDefault<string>("requestId"))</value>
+    </set-header>
+
+  </inbound>
+
+  <!-- ===================================================================
+       BACKEND — APIM wysyła request do Azure OpenAI
+       =================================================================== -->
+  <backend>
+    <!--
+      retry: automatyczne retry przy 429 (rate limit) i 503 (service unavailable).
+      count: max liczba prób.
+      interval: sekundy między próbami.
+      retry-policy-header-name: używa Retry-After z odpowiedzi OpenAI.
+    -->
+    <retry condition="@(context.Response.StatusCode == 429 || context.Response.StatusCode == 503)"
+           count="3"
+           interval="2"
+           max-interval="30"
+           delta="2"
+           first-fast-retry="false">
+      <forward-request buffer-request-body="true" />
+    </retry>
+  </backend>
+
+  <!-- ===================================================================
+       OUTBOUND — przetwarzanie odpowiedzi przed wysłaniem do klienta
+       =================================================================== -->
+  <outbound>
+    <base />
+
+    <!-- -------------------------------------------------------------------
+         BLOK 6: SEMANTIC CACHE STORE
+         Zapisz odpowiedź do Redis dla przyszłych semantycznie podobnych promptów.
+         Tylko 2xx responses, tylko dla tierów >= standard.
+         duration: 1800 sekund = 30 minut (dostosuj do charakteru promptów).
+         ------------------------------------------------------------------- -->
+    <choose>
+      <when condition="@(
+        context.Variables.GetValueOrDefault<string>("tokenTier", "dev") != "dev"
+        && context.Response.StatusCode >= 200
+        && context.Response.StatusCode < 300
+      )">
+        <llm-semantic-cache-store duration="1800" />
+      </when>
+    </choose>
+
+    <!-- -------------------------------------------------------------------
+         BLOK 7: TOKEN METRICS → APPLICATION INSIGHTS
+         llm-emit-token-metric wysyła custom metric z dimensions.
+         Dimensions możesz filtrować w Azure Monitor / Log Analytics:
+           customMetrics | where name == "ai-gateway"
+           | summarize sum(valueSum) by tostring(customDimensions["team"])
+         ------------------------------------------------------------------- -->
+    <llm-emit-token-metric namespace="ai-gateway">
+      <dimension name="team"
+        value="@(context.Variables.GetValueOrDefault<string>("requestTeam", "unknown"))" />
+      <dimension name="app"
+        value="@(context.Variables.GetValueOrDefault<string>("requestApp", "unknown"))" />
+      <dimension name="user"
+        value="@(context.Variables.GetValueOrDefault<string>("requestUser", "anonymous"))" />
+      <dimension name="tier"
+        value="@(context.Variables.GetValueOrDefault<string>("tokenTier", "unknown"))" />
+      <dimension name="subscription"
+        value="@(context.Subscription.Id)" />
+      <dimension name="environment"
+        value="${environment}" />
+      <dimension name="status-code"
+        value="@(context.Response.StatusCode.ToString())" />
+    </llm-emit-token-metric>
+
+    <!-- -------------------------------------------------------------------
+         BLOK 8: RESPONSE HEADERS — informacje diagnostyczne dla klienta
+         ------------------------------------------------------------------- -->
+    <set-header name="x-request-id" exists-action="override">
+      <value>@(context.Variables.GetValueOrDefault<string>("requestId"))</value>
+    </set-header>
+    <set-header name="x-tier" exists-action="override">
+      <value>@(context.Variables.GetValueOrDefault<string>("tokenTier"))</value>
+    </set-header>
+    <set-header name="x-gateway-version" exists-action="override">
+      <value>apim-ai-gateway-v1</value>
+    </set-header>
+    <set-header name="x-environment" exists-action="override">
+      <value>${environment}</value>
+    </set-header>
+
+  </outbound>
+
+  <!-- ===================================================================
+       ON-ERROR — obsługa błędów
+       =================================================================== -->
+  <on-error>
+    <base />
+
+    <!-- Czytelna odpowiedź JSON przy rate limit -->
+    <choose>
+      <when condition="@(context.Response.StatusCode == 429)">
+        <return-response>
+          <set-status code="429" reason="Token Rate Limit Exceeded" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-header name="Retry-After" exists-action="override">
+            <value>60</value>
+          </set-header>
+          <set-body>@{
+            return new JObject(
+              new JProperty("error", new JObject(
+                new JProperty("code", "token_rate_limit_exceeded"),
+                new JProperty("message", "Token rate limit exceeded. Please retry after the rate limit window resets."),
+                new JProperty("tier", context.Variables.GetValueOrDefault<string>("tokenTier", "unknown")),
+                new JProperty("subscription_id", context.Subscription.Id),
+                new JProperty("request_id", context.Variables.GetValueOrDefault<string>("requestId", "unknown")),
+                new JProperty("type", "rate_limit_error")
+              ))
+            ).ToString();
+          }</set-body>
+        </return-response>
+      </when>
+    </choose>
+
+  </on-error>
+
+</policies>
